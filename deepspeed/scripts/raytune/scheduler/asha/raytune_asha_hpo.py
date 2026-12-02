@@ -14,7 +14,7 @@ parser.add_argument("--wd_choices", nargs="+", type=float, default=[0.0, 0.01], 
 args_cli = parser.parse_args()
 from datasets import load_dataset
 
-from transformers import (BloomForCausalLM, BloomTokenizerFast,
+from transformers import (BloomForCausalLM, AutoTokenizer,
                           TrainingArguments, Trainer, DataCollatorForSeq2Seq)
 import ray
 from ray import tune
@@ -27,13 +27,16 @@ from ray.tune.search.optuna import OptunaSearch
 from ray.train.huggingface.transformers import RayTrainReportCallback
 from transformers import TrainerCallback
 from ray.train import report
+from ray.air.integrations.mlflow import MLflowLoggerCallback
+from ray.train import get_context
+import mlflow, time
 
 MODEL_NAME = "bigscience/bloomz-560m"  # Base model for fine-tuning
 
 
 def load_squad():
     """Loads and preprocesses the SQuAD dataset for generative QA."""
-    tokenizer = BloomTokenizerFast.from_pretrained(MODEL_NAME)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
     dataset = load_dataset("squad")
 
     def preprocess_function(examples):
@@ -148,6 +151,46 @@ class TuneReportCallback(TrainerCallback):
             report(metrics)  # Increments training_iteration for ASHA/PBT
 
 
+# --- Live MLflow (rank-0 worker) --------------------------------------------
+# MLflowLoggerCallback (driver) owns one run per trial and logs each Tune report()
+# (eval metrics, once per epoch). This streams the Trainer's per-step logs and GPU/CPU
+# system metrics from the rank-0 worker into that same run while the trial trains.
+# ponytail: not report_to="mlflow": HF re-logs every TrainingArguments field as a param,
+# which raises on PBT's mutated lr/bs/wd and opens a second run per trial.
+MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI")  # read on the driver: worker nodes don't export it
+MLFLOW_EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT_NAME", "bloom-hpo-asha")
+
+
+class MLflowLiveCallback(TrainerCallback):
+    run = None
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if not state.is_world_process_zero:
+            return
+        mlflow.set_tracking_uri(MLFLOW_URI)
+        trial_id = get_context().get_trial_id()
+        for _ in range(30):  # driver opens the run at trial start; normally already there
+            exp = mlflow.get_experiment_by_name(MLFLOW_EXPERIMENT)
+            runs = exp and mlflow.search_runs([exp.experiment_id], f"tags.trial_name LIKE '%{trial_id}'",
+                                              output_format="list")
+            if runs:  # driver tags trial_name = "<trainable>_<trial_id>"
+                self.run = mlflow.start_run(run_id=runs[0].info.run_id, log_system_metrics=True)
+                return
+            time.sleep(2)
+        print(f"MLflowLiveCallback: no MLflow run for trial {trial_id}, live logging off", file=sys.stderr)
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if self.run and logs:  # train/ prefix: keep off the driver's keys and step axis
+            mlflow.log_metrics({f"train/{k}": float(v) for k, v in logs.items()
+                                if isinstance(v, (int, float)) and not k.startswith("eval_")},
+                               step=state.global_step)
+
+    def on_train_end(self, args, state, control, **kwargs):
+        if self.run:
+            mlflow.end_run()  # stops system metrics; the driver sets the final run status
+            self.run = None
+
+
 def train_loop_per_worker(config):
     """
     Main training function executed by each Ray worker.
@@ -172,6 +215,7 @@ def train_loop_per_worker(config):
         bf16=False, fp16=True,  # Mixed precision to save GPU memory
         weight_decay=config["wd"],
         report_to="none",
+        logging_steps=10,  # per-step points for MLflowLiveCallback (default 500)
         deepspeed=args_cli.deepspeed
     )
 
@@ -182,8 +226,8 @@ def train_loop_per_worker(config):
                       args=args,
                       train_dataset=train_ds,
                       eval_dataset=eval_ds,
-                      tokenizer=tok,
-                      callbacks=[TuneReportCallback()],
+                      processing_class=tok,
+                      callbacks=[TuneReportCallback(), MLflowLiveCallback()],
                       data_collator=collator, )
 
     # 5. Prepare Trainer for Ray (wraps DDP/FSDP for multi-worker)
@@ -222,6 +266,11 @@ search_alg = OptunaSearch(metric="eval_loss", mode="min")  # Optuna for sampling
 
 tuner = tune.Tuner(
     trainer.as_trainable(),
+    run_config=RunConfig(callbacks=[MLflowLoggerCallback(  # One MLflow run per trial, logged from the driver
+        tracking_uri=MLFLOW_URI,
+        experiment_name=MLFLOW_EXPERIMENT,
+        tags={"scheduler": "asha", "slurm_job_id": os.environ.get("SLURM_JOB_ID", "")},
+    )]),
     tune_config=tune.TuneConfig(
         search_alg=search_alg,  # Hyperparameter search strategy
         scheduler=tune.schedulers.ASHAScheduler(  # ASHA for early stopping

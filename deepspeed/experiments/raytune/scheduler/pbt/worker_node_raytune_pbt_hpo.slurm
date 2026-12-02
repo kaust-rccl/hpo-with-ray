@@ -1,6 +1,5 @@
 #!/bin/bash
 #SBATCH --job-name=pbt_worker
-#SBACTH --reservation=distributedHPO
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -8,24 +7,24 @@
 #SBATCH --cpus-per-task=20
 #SBATCH --time=01:30:00
 #SBATCH --gpus-per-node=8
-#SBATCH --constraint=v100
+#SBATCH --constraint=a100
 
 
-# --- ENVIRONMENT SETUP ---
-module load dl-workshops hpo-ray
+module load singularity
+RUN="singularity exec --nv -B /ibex ${SIF:?SIF unset, submit workers through the head script}"
 
 export NUM_CPUS_PER_NODE=${SLURM_CPUS_PER_TASK}
 export NUM_GPUS_PER_NODE=${SLURM_GPUS_PER_NODE}
 
 echo "${NUM_GPUS_PER_NODE}"
 read ip_head redis_password dashboard_port < head_node_info
-ray start --address ${ip_head} --redis-password ${redis_password} \
+$RUN ray start --address ${ip_head} --redis-password ${redis_password} \
           --num-cpus ${NUM_CPUS_PER_NODE} --num-gpus ${NUM_GPUS_PER_NODE} \
           --block &
 
 sleep 20
-ray status --address ${ip_head}
+$RUN ray status --address ${ip_head}
 
 # graceful shutdown triggered by the head
 while [ ! -f shutdown.txt ]; do sleep 20; done
-ray stop
+$RUN ray stop
