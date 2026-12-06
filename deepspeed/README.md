@@ -129,14 +129,30 @@ code is needed.
 
 ### Environment Setup
 
-To run the Ray Tune experiments, you'll need a properly configured Conda environment.
+All slurm scripts run inside one multi-arch container (`Dockerfile`, derived from `environment/hpo-raytune.yml` + MLflow 3.7.0).
+Base: `nvcr.io/nvidia/pytorch:25.03-py3` (amd64) / `krccl/sh3-pytorch-gpu:25.03` (arm64). It has **no V100 support**, so jobs request `a100`.
 
-### 1. Create the Conda Environment
-
-Make sure you are inside your project directory, then create the environment using the provided `ray.yml` file:
+### 1. Build and pull the image
 
 ```bash
-conda env create -f environment/hpo-raytune.yml
+# On a machine with Docker + buildx (from the repo root)
+docker buildx build --platform linux/amd64,linux/arm64 -t <repo>/hpo-raytune:mlflow --push deepspeed/
+
+# On the cluster, once (the slurm scripts look for deepspeed/hpo-raytune-mlflow.sif)
+cd deepspeed && module load singularity
+singularity pull hpo-raytune-mlflow.sif docker://<repo>/hpo-raytune:mlflow
+```
+
+Overrides (export before `sbatch`): `SIF=/path/to.sif`, `MLFLOW_TRACKING_URI` (default `file://<deepspeed>/mlruns`), `MLFLOW_EXPERIMENT_NAME`.
+
+### 2. View MLflow results
+
+Each Ray Tune trial / manual combo is one MLflow run (params: lr, bs, wd; metrics: eval_loss, exact_match, f1, ...).
+
+```bash
+cd deepspeed
+singularity exec hpo-raytune-mlflow.sif mlflow ui --backend-store-uri ./mlruns --host 127.0.0.1 --port 5000
+# from your laptop: ssh -L 5000:localhost:5000 $USER@<login-node>, then open http://localhost:5000
 ```
 ### Project Structure
 

@@ -1,6 +1,5 @@
 #!/bin/bash
 #SBATCH --job-name=bayesian_head
-#SBACTH --reservation=distributedHPO
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --ntasks=1
 #SBATCH --tasks-per-node=1
@@ -22,14 +21,47 @@ ROOT_DIR="$( cd "$CURRENT_DIR/../../../../" && pwd )"
 SCRIPT_DIR="$ROOT_DIR/scripts/raytune/scheduler/bayesian"
 DS_CONFIG_DIR="$ROOt_DIR/config"
 
-# --- ENVIRONMENT SETUP ---
-module load dl-workshops hpo-ray
+
+
+# export MLFLOW_TRACKING_URI="${MLFLOW_TRACKING_URI:-file://$ROOT_DIR/mlruns}"
+MLFLOW_SERVER_DIR="$( cd "$ROOT_DIR/mlflow" && pwd )"
+# === MLflow wiring ===
+# === Where mlflow-server writes the URI ===
+PUBLISH_DIR="${PUBLISH_DIR:-$MLFLOW_SERVER_DIR/.mlflow}"   # adjust if server uses a different path
+URI_FILE="$PUBLISH_DIR/current_uri.txt"
+
+# Wait until the server has written the file
+for i in {1..60}; do
+  if [[ -f "$URI_FILE" ]]; then
+    break
+  fi
+  echo "Waiting for MLflow URI in $URI_FILE ..."
+  sleep 2
+done
+
+if [[ ! -f "$URI_FILE" ]]; then
+  echo "ERROR: Could not find MLflow URI file ($URI_FILE)"
+  exit 1
+fi
+
+export MLFLOW_TRACKING_URI="$(cat "$URI_FILE")"
+
+echo "Using MLflow Tracking URI: $MLFLOW_TRACKING_URI"
+
+
+# ---------- container + MLflow -----------------------------------------------
+module load singularity
+: "${SIF:=$ROOT_DIR/hpo-raytune-mlflow.sif}"   # or: export SIF=/path/to.sif | docker://<repo>:<tag>
+[[ "$SIF" == *://* || -f "$SIF" ]] || { echo "Container not found: $SIF (see deepspeed/README.md)"; exit 1; }
+export SIF                                      # inherited by the worker jobs (sbatch exports env)
+RUN="singularity exec --nv -B /ibex $SIF"
+export MLFLOW_TRACKING_URI="${MLFLOW_TRACKING_URI:-file://$ROOT_DIR/mlruns}"
 
 # ---------- worker count ------------------------------------------------------
 : "${NUM_WORKERS:=1}"     # export NUM_WORKERS before sbatch to change
 
 # ---------- dynamic ports ----------------------------------------------------
-export server_port=$(python - <<'PY'
+export server_port=$($RUN python3 - <<'PY'
 import socket
 s = socket.socket()
 s.bind(('', 0))
@@ -37,7 +69,7 @@ print(s.getsockname()[1])
 s.close()
 PY
 )
-export dashboard_port=$(python - <<'PY'
+export dashboard_port=$($RUN python3 - <<'PY'
 import socket
 s = socket.socket()
 s.bind(('', 0))
@@ -56,7 +88,7 @@ export ip_head=${head_node_ip}:${server_port}
 echo "${ip_head} ${redis_password} ${dashboard_port}" > head_node_info
 
 # ---------- start Ray head ----------------------------------------------------
-ray start --node-ip-address ${head_node_ip} --port ${server_port} \
+$RUN ray start --node-ip-address ${head_node_ip} --port ${server_port} \
           --redis-password=${redis_password} --head \
           --dashboard-port ${dashboard_port} --dashboard-host=127.0.0.1 \
           --num-cpus $SLURM_CPUS_PER_TASK  --num-gpus 0 --block &
@@ -70,7 +102,9 @@ for (( i=1; i<=${NUM_WORKERS}; i++ )); do
 done
 
 # wait until workers leave PD (pending) state
-while squeue -n ray_worker_bloom -t PD -h | grep -q . ; do
+job_ids_str=$(IFS=,; echo "${job_ids[*]}")
+while squeue -j "$job_ids_str" -t PD -h | grep -q . ; do
+| grep -q . ; do
   echo "Waiting for worker(s) to start"; sleep 20
 done
 
@@ -91,7 +125,7 @@ export ip_head
 export head_node_ip
 export redis_password
 echo "Launching script from: $(pwd)"
-python -u "$SCRIPT_DIR/raytune_bayesian_hpo.py" \
+$RUN python3 -u "$SCRIPT_DIR/raytune_bayesian_hpo.py" \
 	--num_train_epochs 5 \
 	--deepspeed $ROOT_DIR/config/ds_config.json \
 	--lr_lower $LR_LOWER \
@@ -102,5 +136,5 @@ python -u "$SCRIPT_DIR/raytune_bayesian_hpo.py" \
 # ---------- shutdown ----------------------------------------------------------
 touch shutdown.txt
 sleep 20
-ray stop
+$RUN ray stop
 rm shutdown.txt

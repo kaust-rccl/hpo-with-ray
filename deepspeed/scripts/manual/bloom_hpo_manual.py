@@ -1,17 +1,19 @@
 # ────────────────────────────── Imports ──────────────────────────────
 # Core Python libraries
 import os, time, re, string, json
+from contextlib import nullcontext
 from pathlib import Path
 import argparse
 
 # ML and numerical processing
 import torch, numpy as np
+import mlflow
 
 # Hugging Face datasets + transformers
 from datasets import load_dataset, disable_caching
 from transformers import (
     BloomForCausalLM,
-    BloomTokenizerFast,
+    AutoTokenizer,
     Trainer,
     TrainingArguments,
     DataCollatorForSeq2Seq
@@ -45,7 +47,7 @@ def load_squad():
     - Padding is done to fixed length (512 tokens).
     - Labels have -100 at padding positions (ignored in loss).
     """
-    tokenizer = BloomTokenizerFast.from_pretrained(MODEL_NAME)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
     dataset = load_dataset("squad")
 
     def preprocess_function(examples):
@@ -164,7 +166,7 @@ def evaluate_model(trainer, dataset, tokenizer):
 # ────────────────────────────── Main Script ──────────────────────────────
 def main():
     args = parse_args()
-
+    print("tracking uri",os.environ["MLFLOW_TRACKING_URI"])
     # Load + preprocess dataset
     ds, tok = load_squad()
     train_ds = ds["train"].shuffle(seed=42).select(range(1000))   # small train subset
@@ -186,38 +188,60 @@ def main():
         num_train_epochs=5,
         fp16=True,
         bf16=False,
-        report_to="none",
+        report_to="mlflow",    # Trainer's MLflowCallback streams loss/lr/grad_norm live
+        logging_steps=100,      # default 500 gives only ~1 point per epoch here
+        eval_strategy="epoch", # eval_loss curve while training, not just at the end
         deepspeed=args.deepspeed
     )
 
-    trainer = Trainer(
-        model=model,
-        args=targs,
-        train_dataset=train_ds,
-        eval_dataset=eval_ds,
-        tokenizer=tok,
-        data_collator=collator
-    )
+    # MLflow: one run per combo, owned by rank 0. Tracking URI comes from
+    # MLFLOW_TRACKING_URI (slurm script). The Trainer's MLflowCallback joins this
+    # active run instead of opening its own, so the final metrics below land in it too.
+    is_rank0 = int(os.environ.get("RANK", 0)) == 0
+    if is_rank0:
+        mlflow.set_experiment(os.environ.get("MLFLOW_EXPERIMENT_NAME", "bloom-hpo-manual"))
+    run_ctx = mlflow.start_run(
+        run_name=tag, log_system_metrics=True,  # GPU/CPU/mem live, like mlflow-training
+        tags={"scheduler": "manual", "slurm_job_id": os.environ.get("SLURM_JOB_ID", "")},
+    ) if is_rank0 else nullcontext()
 
-    # Train and time it
-    start = time.time()
-    trainer.train()
-    eval_results = trainer.evaluate()  # HuggingFace eval
-    metrics = evaluate_model(trainer, eval_ds, tok)  # custom eval
-    metrics["eval_loss"] = eval_results["eval_loss"]
-    runtime = time.time() - start
+    with run_ctx:
+        if is_rank0:
+            mlflow.log_params({"lr": args.lr, "bs": args.bs, "wd": args.wd})
 
-    # Final log
-    summary = {
-        "tag": tag,
-        "lr": args.lr,
-        "bs": args.bs,
-        "wd": args.wd,
-        "eval_loss": float(metrics.get("eval_loss", float("nan"))),
-        "runtime_s": round(runtime, 2),
-    }
+        trainer = Trainer(
+            model=model,
+            args=targs,
+            train_dataset=train_ds,
+            eval_dataset=eval_ds,
+            processing_class=tok,
+            data_collator=collator
+        )
 
-    print("saved:", summary)
+        # Train and time it
+        start = time.time()
+        trainer.train()
+        eval_results = trainer.evaluate()  # HuggingFace eval
+        metrics = evaluate_model(trainer, eval_ds, tok)  # custom eval (all ranks: ZeRO-3 generate)
+        metrics["eval_loss"] = eval_results["eval_loss"]
+        runtime = time.time() - start
+
+        # Final log
+        summary = {
+            "tag": tag,
+            "lr": args.lr,
+            "bs": args.bs,
+            "wd": args.wd,
+            "eval_loss": float(metrics.get("eval_loss", float("nan"))),
+            "runtime_s": round(runtime, 2),
+        }
+
+        print("saved:", summary)
+
+        if is_rank0:
+            mlflow.log_metrics({"runtime_s": runtime,
+                                "exact_match": float(metrics["exact_match"]),
+                                "f1": float(metrics["f1"])}, step=trainer.state.global_step)
 
 # ───────────────────────────── Entry Point ─────────────────────────────
 if __name__ == "__main__":
